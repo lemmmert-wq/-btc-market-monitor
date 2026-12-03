@@ -6,7 +6,7 @@ on:
       - '.github/workflows/btc-market-monitor.yml'
       - 'btc-monitor/collect.py'
   schedule:
-    - cron: '0 7,14,21 * * *'
+    - cron: '7,22,37,52 * * * *'
 permissions:
   contents: write
 concurrency:
@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
       - run: python3 btc-monitor/collect.py
       - run: |
           git config user.name "github-actions[bot]"
