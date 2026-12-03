@@ -113,10 +113,51 @@ if previous.exists():
 snapshot["quality"]={"books_ok":sum("error" not in b for b in books.values()),"indicators_ok":sum("error" not in v for v in indicators.values()),"indicator_errors":{k:v["error"] for k,v in indicators.items() if "error" in v},"note":"Snapshots do not establish continuous CVD, actual liquidations or order execution."}
 
 
+# Experimental spot-only decision support; no execution or account access.
+def decision():
+    b=books.get("bitvavo",{})
+    m=indicators.get("candles_15",{})
+    h=indicators.get("candles_60",{})
+    t=indicators.get("spot_trades",{})
+    result={"status":"WAIT","experimental":True,"valid_until":(now+datetime.timedelta(minutes=15)).isoformat(),"fee_per_side_assumption":0.0025,"slippage_per_side_assumption":0.001,"reasons":[]}
+    if any("error" in x or not x for x in (b,m,h,t)) or snapshot["quality"]["books_ok"]<3:
+        result["reasons"].append("Missing required market data"); return result
+    rows=m["candles"]; hourly=h["candles"]; price=b["asks"]["min_eur"]; atr=m["atr14_eur"]
+    if now.timestamp()*1000-t["end_ms"]>120000 or now.timestamp()*1000-(rows[-1][0]+900000)>1200000:
+        result["reasons"].append("Stale trades or candles"); return result
+    if atr<=0: return result
+    supports=[]; resistances=[]
+    for series in (rows[-100:],hourly[-120:]):
+        for i in range(2,len(series)-2):
+            window=series[i-2:i+3]
+            if series[i][3]==min(r[3] for r in window): supports.append(series[i][3])
+            if series[i][2]==max(r[2] for r in window): resistances.append(series[i][2])
+    result["support_eur"]=sorted(set(x for x in supports if x<price),reverse=True)[:8]
+    result["resistance_eur"]=sorted(set(x for x in resistances if x>price))[:8]
+    checks={"hourly_trend":h["last_close_eur"]>h.get("ema20_eur",float("inf")),"15m_recovery":rows[-1][4]>m.get("ema20_eur",float("inf")) and rows[-1][4]>rows[-2][4],"spot_buy_flow":t["buy_share"]>=0.55,"volume_confirmation":(m.get("volume_ratio_last_vs_previous20") or 0)>=1.0,"spread_ok":b["spread_bps"]<=10,"depth_ok":b["nearby_depth"]["1"]["coverage"] and b["nearby_depth"]["1"]["bid_eur"]>=b["nearby_depth"]["1"]["ask_eur"]}
+    result["checks"]=checks
+    result["reasons"]=[k for k,v in checks.items() if not v]
+    if not all(checks.values()): return result
+    if not result["support_eur"] or not result["resistance_eur"]: result["reasons"].append("No confirmed pivot levels"); return result
+    import math
+    entry=math.floor(price)
+    stop=math.floor(min(result["support_eur"][0]-0.25*atr,entry-1.5*atr))
+    target=math.floor(result["resistance_eur"][0]-0.15*atr)
+    cost=0.0035
+    risk=1-stop*(1-cost)/(entry*(1+cost))
+    reward=target*(1-cost)/(entry*(1+cost))-1
+    if stop<=0 or risk<=0 or reward/risk<2: result["reasons"].append("Nearest resistance offers less than 2:1 net reward/risk"); return result
+    result.update(status="PAPER_CANDIDATE",entry_limit_eur=entry,stop_trigger_eur=stop,target_limit_eur=target,net_reward_risk=round(reward/risk,3),net_gain_pct=round(reward*100,3),estimated_loss_pct=round(risk*100,3),max_holding_hours=120,entry_expiry_minutes=15)
+    return result
+try: snapshot["decision"]=decision()
+except Exception as e: snapshot["decision"]={"status":"WAIT","error":str(e)}
+snapshot["schema_version"]=4
+# Store compact historical summaries, not repeated raw candles or trades.
+
 root=pathlib.Path("btc-monitor/data"); root.mkdir(parents=True,exist_ok=True)
 (root/"latest.json").write_text(json.dumps(snapshot,indent=2))
 history=root/"history"; history.mkdir(exist_ok=True)
-(history/(now.strftime("%Y%m%dT%H%M%SZ")+".json")).write_text(json.dumps(snapshot,separators=(",",":")))
+(history/(now.strftime("%Y%m%dT%H%M%SZ")+".json")).write_text(json.dumps({"timestamp":snapshot["timestamp"],"decision":snapshot["decision"],"quality":snapshot["quality"],"indicators":{k:{a:b for a,b in v.items() if a not in ("candles","trades","data","approx_volume_profile_btc")} for k,v in indicators.items()}},separators=(",",":")))
 for f in history.glob("*.json"):
     if f.name < (now-datetime.timedelta(days=30)).strftime("%Y%m%dT%H%M%SZ"): f.unlink()
 print(json.dumps({k: v.get("error","ok") for k,v in books.items()}))
