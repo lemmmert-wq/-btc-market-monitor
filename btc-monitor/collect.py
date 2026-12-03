@@ -56,7 +56,7 @@ def market_data(item):
     except Exception as e: return name,{"error":str(e),"source":url}
 base="https://api.bitvavo.com/v2/BTC-EUR/"
 market_urls={"spot_trades":base+"trades?limit=1000","candles_1":base+"candles?interval=1m&limit=1440","candles_15":base+"candles?interval=15m&limit=192","candles_60":base+"candles?interval=1h&limit=300","funding": "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=10","open_interest":"https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT","open_interest_history":"https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=24","derivatives_bybit":"https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT"}
-market_urls.update({"kraken_futures":"https://futures.kraken.com/derivatives/api/v3/tickers","deribit_volatility":"https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&resolution=3600&start_timestamp="+str(int((now-datetime.timedelta(days=2)).timestamp()*1000))+"&end_timestamp="+str(int(now.timestamp()*1000)),"fear_greed":"https://api.alternative.me/fng/?limit=7"})
+market_urls.update({"onchain_mempool":"https://mempool.space/api/mempool","onchain_fees":"https://mempool.space/api/v1/fees/recommended","kraken_futures":"https://futures.kraken.com/derivatives/api/v3/tickers","deribit_volatility":"https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&resolution=3600&start_timestamp="+str(int((now-datetime.timedelta(days=2)).timestamp()*1000))+"&end_timestamp="+str(int(now.timestamp()*1000)),"fear_greed":"https://api.alternative.me/fng/?limit=7"})
 for key in ("funding","open_interest","open_interest_history","derivatives_bybit"): market_urls.pop(key,None)
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool: indicators=dict(pool.map(market_data,market_urls.items()))
 snapshot["indicators"]=indicators
@@ -153,6 +153,58 @@ try: snapshot["decision"]=decision()
 except Exception as e: snapshot["decision"]={"status":"WAIT","error":str(e)}
 snapshot["schema_version"]=4
 # Store compact historical summaries, not repeated raw candles or trades.
+
+# Paper ledger and gap-aware sampled trade flow.
+def extensions():
+    old=json.loads(previous.read_text()) if previous.exists() else {}
+    t=indicators.get("spot_trades",{})
+    rows=t.get("trades",[])
+    prior=old.get("flow_history",{})
+    if rows:
+        last=prior.get("last_ms",0)
+        overlap=bool(last and rows[0]["timestamp"]<last)
+        fresh=[r for r in rows if r["timestamp"]>last] if overlap else rows
+        delta=sum(float(r["amount"])*float(r["price"])*(1 if r["side"]=="buy" else -1) for r in fresh)
+        snapshot["flow_history"]={"last_ms":rows[-1]["timestamp"],"segment_delta_eur":delta+(prior.get("segment_delta_eur",0) if overlap else 0),"gap_count":prior.get("gap_count",0)+int(bool(last and not overlap)),"overlap":overlap,"note":"Sampled CVD resets on gaps; equal timestamp boundary may omit trades"}
+    ledger=old.get("paper_ledger",{"initial_eur":100,"cash_eur":100,"closed":[],"active":None})
+    candles=indicators.get("candles_1",{}).get("candles",[])
+    active=ledger.get("active")
+    cost=0.0035
+    if active and candles:
+        eligible=[r for r in candles if r[0]>=active["cursor_ms"]]
+        if eligible and eligible[0][0]>active["cursor_ms"]:
+            active["data_gap"]=True
+        if not active.get("data_gap"):
+            for r in eligible:
+                ts,o,hi,lo,cl,vol=r
+                active["cursor_ms"]=ts+60000
+                if active["state"]=="pending":
+                    if ts>=active["expiry_ms"]:
+                        ledger["active"]=None; break
+                    if lo<active["entry_limit_eur"]:
+                        active["state"]="open"; active["filled_ms"]=ts
+                    else: continue
+                stop=active["stop_trigger_eur"]; target=active["target_limit_eur"]
+                exit_price=None; reason=None
+                if lo<=stop: exit_price=min(o,stop); reason="stop"
+                elif hi>target and ts>active["filled_ms"]: exit_price=target; reason="target"
+                elif ts>=active["filled_ms"]+120*3600000: exit_price=o; reason="timeout"
+                if exit_price is not None:
+                    pnl=active["budget_eur"]*(exit_price*(1-cost)/(active["entry_limit_eur"]*(1+cost))-1)
+                    ledger["cash_eur"]+=pnl
+                    ledger["closed"].append(dict(active,exit_eur=exit_price,pnl_eur=pnl,reason=reason,exit_ms=ts))
+                    ledger["active"]=None; break
+    d=snapshot["decision"]
+    if not ledger.get("active") and d.get("status")=="PAPER_CANDIDATE" and ledger["cash_eur"]>0:
+        start=(int(now.timestamp()*1000)//60000+1)*60000
+        ledger["active"]=dict(d,state="pending",cursor_ms=start,expiry_ms=start+15*60000,budget_eur=ledger["cash_eur"])
+    ledger["stats"]={"closed":len(ledger["closed"]),"wins":sum(x["pnl_eur"]>0 for x in ledger["closed"]),"net_pnl_eur":ledger["cash_eur"]-ledger["initial_eur"]}
+    ledger["note"]="New automated test series, excludes earlier manual exercise. Candle simulation, stop first on ambiguity, strict limit touch, no real orders; gaps freeze active trade."
+    snapshot["paper_ledger"]=ledger
+    snapshot["validation"]={"status":"forward_test","note":"Full historical strategy cannot be reconstructed from candles without historical order books and trade flow. No claimed backtest performance."}
+try: extensions()
+except Exception as e: snapshot["extension_error"]=str(e)
+snapshot["schema_version"]=5
 
 root=pathlib.Path("btc-monitor/data"); root.mkdir(parents=True,exist_ok=True)
 (root/"latest.json").write_text(json.dumps(snapshot,indent=2))
