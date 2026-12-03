@@ -47,14 +47,71 @@ def market_data(item):
             out.update(rsi14=100-100/(1+gain/loss) if loss else (100 if gain else 50),vwap_approx_eur=sum((x[2]+x[3]+x[4])/3*x[5] for x in rows)/vol if vol else None,volume_btc=vol,last_close_eur=closes[-1],candles=rows,note="Closed candles only; VWAP approximation over returned window")
         else:
             if isinstance(d,dict) and ("code" in d or d.get("retCode",0)!=0): raise ValueError(str(d))
+            if name=="kraken_futures":
+                d=[x for x in d["tickers"] if x.get("symbol","").lower() in ("pi_xbtusd","pf_xbtusd","pf_btcusd")]
+                if not d: raise ValueError("BTC perpetual not found")
+            if isinstance(d,dict) and d.get("error"): raise ValueError(str(d["error"]))
             out["data"]=d
         return name,out
     except Exception as e: return name,{"error":str(e),"source":url}
 base="https://api.bitvavo.com/v2/BTC-EUR/"
-market_urls={"spot_trades":base+"trades?limit=1000","candles_1":base+"candles?interval=1m&limit=1440","candles_15":base+"candles?interval=15m&limit=192","candles_60":base+"candles?interval=1h&limit=168","funding": "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=10","open_interest":"https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT","open_interest_history":"https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=24","derivatives_bybit":"https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT"}
+market_urls={"spot_trades":base+"trades?limit=1000","candles_1":base+"candles?interval=1m&limit=1440","candles_15":base+"candles?interval=15m&limit=192","candles_60":base+"candles?interval=1h&limit=300","funding": "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=10","open_interest":"https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT","open_interest_history":"https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=24","derivatives_bybit":"https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT"}
+market_urls.update({"kraken_futures":"https://futures.kraken.com/derivatives/api/v3/tickers","deribit_volatility":"https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&resolution=3600&start_timestamp="+str(int((now-datetime.timedelta(days=2)).timestamp()*1000))+"&end_timestamp="+str(int(now.timestamp()*1000)),"fear_greed":"https://api.alternative.me/fng/?limit=7"})
+for key in ("funding","open_interest","open_interest_history","derivatives_bybit"): market_urls.pop(key,None)
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool: indicators=dict(pool.map(market_data,market_urls.items()))
 snapshot["indicators"]=indicators
-snapshot["schema_version"]=2
+snapshot["schema_version"]=3
+for key,v in indicators.items():
+    rows=v.get("candles",[])
+    if not rows: continue
+    closes=[r[4] for r in rows]
+    tr=[max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])) for a,b in zip(rows,rows[1:])]
+    atr=sum(tr[:14])/14
+    for x in tr[14:]: atr=(atr*13+x)/14
+    v["atr14_eur"]=atr
+    v["atr14_pct"]=100*atr/closes[-1]
+    for n in (20,50,200):
+        if len(closes)>=n:
+            ema=sum(closes[:n])/n
+            for x in closes[n:]: ema+=(x-ema)*2/(n+1)
+            v["ema"+str(n)+"_eur"]=ema
+    v["volume_ratio_last_vs_previous20"]=rows[-1][5]/(sum(r[5] for r in rows[-21:-1])/20) if len(rows)>=21 and sum(r[5] for r in rows[-21:-1]) else None
+    v["recent_high_eur"]=max(r[2] for r in rows[-20:])
+    v["recent_low_eur"]=min(r[3] for r in rows[-20:])
+    profile=collections.defaultdict(float)
+    for r in rows: profile[int(((r[2]+r[3]+r[4])/3)//250)*250]+=r[5]
+    v["approx_volume_profile_btc"]=[{"from_eur":p,"btc":q} for p,q in sorted(profile.items(),key=lambda x:-x[1])[:20]]
+    v["profile_note"]="Approximation using candle typical price, not trade-level volume profile"
+for name,b in books.items():
+    if "error" in b: continue
+    bid=b["bids"]["max_eur"]; ask=b["asks"]["min_eur"]; mid=(bid+ask)/2
+    b["spread_eur"]=ask-bid
+    b["spread_bps"]=10000*(ask-bid)/mid
+    # Only complete buckets inside symmetric windows; coverage may be incomplete.
+    b["nearby_depth"]={}
+    for pct in (1,2):
+        lo=mid*(1-pct/100); hi=mid*(1+pct/100)
+        bv=sum(x["eur"] for x in b["bids"]["buckets_250_eur"] if x["from_eur"]>=lo)
+        av=sum(x["eur"] for x in b["asks"]["buckets_250_eur"] if x["from_eur"]+250<=hi)
+        b["nearby_depth"][str(pct)]={"bid_eur":bv,"ask_eur":av,"coverage":b["bids"]["min_eur"]<=lo and b["asks"]["max_eur"]>=hi,"note":"Whole buckets only; boundary buckets excluded"}
+previous=pathlib.Path("btc-monitor/data/latest.json")
+if previous.exists():
+    try:
+        old=json.loads(previous.read_text())
+        snapshot["book_comparison"]={"previous_timestamp":old["timestamp"],"changes":{}}
+        for name,b in books.items():
+            prior=old.get("books",{}).get(name,{})
+            if "error" in b or "bids" not in prior: continue
+            changes={}
+            for side in ("bids","asks"):
+                a={x["from_eur"]:x["eur"] for x in prior[side]["buckets_250_eur"]}
+                z={x["from_eur"]:x["eur"] for x in b[side]["buckets_250_eur"]}
+                common=[p for p in a.keys()|z.keys() if p>=max(prior[side]["min_eur"],b[side]["min_eur"]) and p+250<=min(prior[side]["max_eur"],b[side]["max_eur"])]
+                changes[side]=sorted([{"from_eur":p,"change_eur":round(z.get(p,0)-a.get(p,0),2)} for p in common],key=lambda x:-abs(x["change_eur"]))[:15]
+            snapshot["book_comparison"]["changes"][name]=changes
+    except Exception as e: snapshot["comparison_error"]=str(e)
+snapshot["quality"]={"books_ok":sum("error" not in b for b in books.values()),"indicators_ok":sum("error" not in v for v in indicators.values()),"indicator_errors":{k:v["error"] for k,v in indicators.items() if "error" in v},"note":"Snapshots do not establish continuous CVD, actual liquidations or order execution."}
+
 
 root=pathlib.Path("btc-monitor/data"); root.mkdir(parents=True,exist_ok=True)
 (root/"latest.json").write_text(json.dumps(snapshot,indent=2))
