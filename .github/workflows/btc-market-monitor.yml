@@ -15,16 +15,32 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - run: python3 btc-monitor/collect.py
-      - run: |
+      - name: Collect and publish with conflict retry
+        shell: bash
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add btc-monitor/data
-          git commit -m "Update BTC order book snapshots [skip ci]"
-          git pull --rebase
-          git push
+          for attempt in 1 2 3 4; do
+            git fetch origin main
+            git reset --hard origin/main
+            git clean -fd -- btc-monitor/data
+            python3 btc-monitor/collect.py
+            git add btc-monitor/data
+            if git diff --cached --quiet; then
+              echo "No changes to publish"
+              exit 0
+            fi
+            git commit -m "Update BTC order book snapshots [skip ci]"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push failed; retrying from current remote state (attempt $attempt)"
+            sleep 5
+          done
+          echo "::error::Could not publish snapshot after four attempts"
+          exit 1
