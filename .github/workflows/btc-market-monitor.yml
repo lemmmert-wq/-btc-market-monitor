@@ -6,7 +6,7 @@ on:
       - '.github/workflows/btc-market-monitor.yml'
       - 'btc-monitor/collect.py'
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '4,19,34,49 * * * *'
 permissions:
   contents: write
 concurrency:
@@ -35,7 +35,7 @@ jobs:
               echo "No changes to publish"
               exit 0
             fi
-            git commit -m "Update BTC order book snapshots [skip ci]"
+            git commit -m "Update BTC order book snapshots"
             if git push origin HEAD:main; then
               exit 0
             fi
