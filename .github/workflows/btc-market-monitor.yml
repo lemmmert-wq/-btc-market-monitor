@@ -6,7 +6,7 @@ on:
       - '.github/workflows/btc-market-monitor.yml'
       - 'btc-monitor/collect.py'
   schedule:
-    - cron: '4,19,34,49 * * * *'
+    - cron: '4-59/5 * * * *'
 permissions:
   contents: write
 concurrency:
