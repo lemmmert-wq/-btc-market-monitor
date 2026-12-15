@@ -206,10 +206,15 @@ def advance_ledger(prior,d):
     if not ledger.get("active") and d.get("status")=="PAPER_CANDIDATE" and ledger["cash_eur"]>0:
         start=(int(now.timestamp()*1000)//60000+1)*60000
         ledger["active"]=dict(d,state="pending",cursor_ms=start,expiry_ms=start+15*60000,budget_eur=ledger["cash_eur"])
-    ledger["stats"]={"closed":len(ledger["closed"]),"wins":sum(x["pnl_eur"]>0 for x in ledger["closed"]),"net_pnl_eur":ledger["cash_eur"]-ledger["initial_eur"]}
+    pnls=[x["pnl_eur"] for x in ledger["closed"]]
+    wins=[p for p in pnls if p>0]; losses=[p for p in pnls if p<0]
+    equity=peak=ledger["initial_eur"]; dd=0
+    for pnl in pnls:
+        equity+=pnl; peak=max(peak,equity); dd=max(dd,(peak-equity)/peak)
+    ledger["stats"]={"closed":len(pnls),"wins":len(wins),"net_pnl_eur":ledger["cash_eur"]-ledger["initial_eur"],"winrate":len(wins)/len(pnls) if pnls else None,"avg_win_eur":sum(wins)/len(wins) if wins else None,"avg_loss_eur":sum(losses)/len(losses) if losses else None,"closed_equity_drawdown_pct":dd*100,"estimated_cost_eur":sum(x["budget_eur"]*cost/(1+cost)*(1+x["exit_eur"]/x["entry_limit_eur"]) for x in ledger["closed"])}
     ledger["note"]="New automated test series, excludes earlier manual exercise. Candle simulation, stop first on ambiguity, strict limit touch, no real orders; gaps freeze active trade."
     return ledger
-    # snapshot["validation"]={"status":"forward_test","note":"Full historical strategy cannot be reconstructed from candles without historical order books and trade flow. No claimed backtest performance."}
+snapshot["validation"]={"status":"forward_test","note":"Full historical strategy cannot be reconstructed from candles without historical order books and trade flow. No claimed backtest performance."}
 try: extensions()
 except Exception as e: snapshot["extension_error"]=str(e)
 snapshot["schema_version"]=6
