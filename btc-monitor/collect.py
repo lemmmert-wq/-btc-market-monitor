@@ -114,7 +114,7 @@ snapshot["quality"]={"books_ok":sum("error" not in b for b in books.values()),"i
 
 
 # Experimental spot-only decision support; no execution or account access.
-def decision():
+def decision(min_checks=6, experimental_variant=False):
     b=books.get("bitvavo",{})
     m=indicators.get("candles_15",{})
     h=indicators.get("candles_60",{})
@@ -137,12 +137,12 @@ def decision():
     checks={"hourly_trend":h["last_close_eur"]>h.get("ema20_eur",float("inf")),"15m_recovery":rows[-1][4]>m.get("ema20_eur",float("inf")) and rows[-1][4]>rows[-2][4],"spot_buy_flow":t["buy_share"]>=0.55,"volume_confirmation":(m.get("volume_ratio_last_vs_previous20") or 0)>=1.0,"spread_ok":b["spread_bps"]<=10,"depth_ok":b["nearby_depth"]["1"]["coverage"] and b["nearby_depth"]["1"]["bid_eur"]>=b["nearby_depth"]["1"]["ask_eur"]}
     result["checks"]=checks
     result["reasons"]=[k for k,v in checks.items() if not v]
-    if not all(checks.values()): return result
-    if not result["support_eur"] or not result["resistance_eur"]: result["reasons"].append("No confirmed pivot levels"); return result
+    if sum(bool(v) for v in checks.values())<min_checks or not checks['spread_ok'] or (experimental_variant and not any(checks[k] for k in ('hourly_trend','15m_recovery','spot_buy_flow'))): return result
+    if not experimental_variant and (not result["support_eur"] or not result["resistance_eur"]): result["reasons"].append("No confirmed pivot levels"); return result
     import math
     entry=math.floor(price)
-    stop=math.floor(min(result["support_eur"][0]-0.25*atr,entry-1.5*atr))
-    target=math.floor(result["resistance_eur"][0]-0.15*atr)
+    stop=math.floor(entry-1.5*atr) if experimental_variant else math.floor(min(result["support_eur"][0]-0.25*atr,entry-1.5*atr))
+    target=math.ceil(entry*(1+0.0035)/(1-0.0035)*(1+2*(1-stop*(1-0.0035)/(entry*(1+0.0035))))) if experimental_variant else math.floor(result["resistance_eur"][0]-0.15*atr)
     cost=0.0035
     risk=1-stop*(1-cost)/(entry*(1+cost))
     reward=target*(1-cost)/(entry*(1+cost))-1
@@ -166,7 +166,14 @@ def extensions():
         fresh=[r for r in rows if r["timestamp"]>last] if overlap else rows
         delta=sum(float(r["amount"])*float(r["price"])*(1 if r["side"]=="buy" else -1) for r in fresh)
         snapshot["flow_history"]={"last_ms":rows[-1]["timestamp"],"segment_delta_eur":delta+(prior.get("segment_delta_eur",0) if overlap else 0),"gap_count":prior.get("gap_count",0)+int(bool(last and not overlap)),"overlap":overlap,"note":"Sampled CVD resets on gaps; equal timestamp boundary may omit trades"}
-    ledger=old.get("paper_ledger",{"initial_eur":100,"cash_eur":100,"closed":[],"active":None})
+    snapshot["paper_ledger"]=advance_ledger(old.get("paper_ledger"),snapshot["decision"])
+    snapshot["paper_variants"]={}
+    for name,n in (("balanced",5),("experimental",4)):
+        d=decision(n,True)
+        snapshot["paper_variants"][name]={"decision":d,"ledger":advance_ledger(old.get("paper_variants",{}).get(name,{}).get("ledger"),d)}
+
+def advance_ledger(prior,d):
+    ledger=prior or {"initial_eur":100,"cash_eur":100,"closed":[],"active":None}
     candles=indicators.get("candles_1",{}).get("candles",[])
     active=ledger.get("active")
     cost=0.0035
@@ -177,6 +184,8 @@ def extensions():
         if not active.get("data_gap"):
             for r in eligible:
                 ts,o,hi,lo,cl,vol=r
+                if ts!=active["cursor_ms"]:
+                    active["data_gap"]=True; break
                 active["cursor_ms"]=ts+60000
                 if active["state"]=="pending":
                     if ts>=active["expiry_ms"]:
@@ -194,22 +203,21 @@ def extensions():
                     ledger["cash_eur"]+=pnl
                     ledger["closed"].append(dict(active,exit_eur=exit_price,pnl_eur=pnl,reason=reason,exit_ms=ts))
                     ledger["active"]=None; break
-    d=snapshot["decision"]
     if not ledger.get("active") and d.get("status")=="PAPER_CANDIDATE" and ledger["cash_eur"]>0:
         start=(int(now.timestamp()*1000)//60000+1)*60000
         ledger["active"]=dict(d,state="pending",cursor_ms=start,expiry_ms=start+15*60000,budget_eur=ledger["cash_eur"])
     ledger["stats"]={"closed":len(ledger["closed"]),"wins":sum(x["pnl_eur"]>0 for x in ledger["closed"]),"net_pnl_eur":ledger["cash_eur"]-ledger["initial_eur"]}
     ledger["note"]="New automated test series, excludes earlier manual exercise. Candle simulation, stop first on ambiguity, strict limit touch, no real orders; gaps freeze active trade."
-    snapshot["paper_ledger"]=ledger
-    snapshot["validation"]={"status":"forward_test","note":"Full historical strategy cannot be reconstructed from candles without historical order books and trade flow. No claimed backtest performance."}
+    return ledger
+    # snapshot["validation"]={"status":"forward_test","note":"Full historical strategy cannot be reconstructed from candles without historical order books and trade flow. No claimed backtest performance."}
 try: extensions()
 except Exception as e: snapshot["extension_error"]=str(e)
-snapshot["schema_version"]=5
+snapshot["schema_version"]=6
 
 root=pathlib.Path("btc-monitor/data"); root.mkdir(parents=True,exist_ok=True)
 (root/"latest.json").write_text(json.dumps(snapshot,indent=2))
 history=root/"history"; history.mkdir(exist_ok=True)
-(history/(now.strftime("%Y%m%dT%H%M%SZ")+".json")).write_text(json.dumps({"timestamp":snapshot["timestamp"],"decision":snapshot["decision"],"quality":snapshot["quality"],"indicators":{k:{a:b for a,b in v.items() if a not in ("candles","trades","data","approx_volume_profile_btc")} for k,v in indicators.items()}},separators=(",",":")))
+(history/(now.strftime("%Y%m%dT%H%M%SZ")+".json")).write_text(json.dumps({"timestamp":snapshot["timestamp"],"decision":snapshot["decision"],"quality":snapshot["quality"],"paper_ledger":snapshot.get("paper_ledger"),"paper_variants":snapshot.get("paper_variants"),"indicators":{k:{a:b for a,b in v.items() if a not in ("candles","trades","data","approx_volume_profile_btc")} for k,v in indicators.items()}},separators=(",",":")))
 for f in history.glob("*.json"):
     if f.name < (now-datetime.timedelta(days=30)).strftime("%Y%m%dT%H%M%SZ"): f.unlink()
 print(json.dumps({k: v.get("error","ok") for k,v in books.items()}))
