@@ -159,6 +159,58 @@ def candle_benchmark(prior, candles, asof_ms):
     ledger["note"]="Separate predeclared candle-only forward benchmark; delayed replay of post-activation closed candles, next bar open, no order book or live execution claims; missing bars retry."
     return stats(ledger)
 
+def update_sampled_flow(prior, old_rows, rows, fetch_page):
+    """Deduplicate by trade ID, repair gaps only if all bounded pages are complete."""
+    if not rows:
+        return dict(prior,unavailable=True,note="No current sample; previous counters retained")
+    rows=sorted(rows,key=lambda x:x["timestamp"])
+    last=prior.get("last_ms",0)
+    latest=rows[-1]["timestamp"]
+    if last and latest<last:
+        return dict(prior,unavailable=True,note="Current sample older than previous sample")
+    boundary=set(prior.get("boundary_ids",[])) or {x.get("id") for x in old_rows if x["timestamp"]==last and x.get("id")}
+    current_ids={x.get("id") for x in rows if x.get("id")}
+    ids_ok=bool(boundary) and all(x.get("id") for x in rows)
+    overlap=bool(last and ids_ok and boundary<=current_ids and rows[0]["timestamp"]<last)
+    repaired=False; error=None; calls=0
+    merged={x.get("id",str(i)):x for i,x in enumerate(rows)}
+    if last and not overlap:
+        try:
+            if not ids_ok: raise ValueError("Missing trade IDs at previous boundary")
+            def complete(lo,hi):
+                nonlocal calls
+                if lo>hi: return
+                if hi-lo>24*3600000-2000:
+                    mid=(lo+hi)//2; complete(lo,mid); complete(mid+1,hi); return
+                if calls>=24: raise ValueError("Trade recovery page budget exhausted")
+                calls+=1
+                page=fetch_page(max(0,lo-1),hi+1)
+                if not isinstance(page,list): raise ValueError("Invalid public trades page")
+                if len(page)>=1000:
+                    if lo==hi: raise ValueError("Too many trades at a single timestamp")
+                    mid=(lo+hi)//2; complete(lo,mid); complete(mid+1,hi); return
+                for x in page:
+                    if not x.get("id"): raise ValueError("Missing trade ID")
+                    if lo<=x["timestamp"]<=hi: merged[x["id"]]=x
+            complete(last,max(last,rows[0]["timestamp"]))
+            if not boundary<=set(merged): raise ValueError("Previous trade boundary not recovered")
+            repaired=True
+        except Exception as exc:
+            error=str(exc)
+            merged={x.get("id",str(i)):x for i,x in enumerate(rows)}
+    continuous=overlap or repaired
+    fresh=[x for x in merged.values() if not continuous or x["timestamp"]>last or (x["timestamp"]==last and x.get("id") not in boundary)]
+    delta=sum(float(x["amount"])*float(x["price"])*(1 if x["side"]=="buy" else -1) for x in fresh)
+    latest_ids=sorted({x["id"] for x in merged.values() if x["timestamp"]==latest and x.get("id")})
+    if continuous and latest==last: latest_ids=sorted(set(latest_ids)|boundary)
+    return {"last_ms":latest,"boundary_ids":latest_ids,
+        "segment_delta_eur":delta+(prior.get("segment_delta_eur",0) if continuous else 0),
+        "gap_count":prior.get("gap_count",0)+int(bool(last and not continuous)),
+        "recovered_gap_count":prior.get("recovered_gap_count",0)+int(repaired),
+        "overlap":overlap,"recovered_this_run":repaired,"recovery_pages":calls,
+        "recovery_error":error,
+        "note":"Public BTC/EUR taker-flow sample. Bounded complete-page recovery and ID dedup; unresolved gaps start new segment; historical gaps not erased."}
+
 def paper_self_test():
     def eq(a,b): assert abs(a-b)<1e-8,(a,b)
     # Live decision must not fill a candle before it was made.
@@ -197,8 +249,16 @@ def paper_self_test():
     assert len(b["closed"])==1 and b["closed"][0]["reason"]=="stop"
     assert b["cash_eur"]<100 and b["stats"]["closed_equity_drawdown_pct"]>0
     assert len(candle_benchmark(b,[],t+2*QUARTER)["closed"])==1
+    trade=lambda i,t: {"id":str(i),"timestamp":t,"amount":"1","price":"10","side":"buy"}
+    a,b,c,d=trade(1,100),trade(2,100),trade(3,200),trade(4,300)
+    f=update_sampled_flow({"last_ms":100,"boundary_ids":["1"],"gap_count":5,"segment_delta_eur":10},[a],[c,d],lambda lo,hi:[a,b,c])
+    assert f["recovered_this_run"] and f["gap_count"]==5 and f["segment_delta_eur"]==40
+    f2=update_sampled_flow(f,[c,d],[d],lambda lo,hi:[])
+    assert f2["segment_delta_eur"]==40 and f2["gap_count"]==5
+    bad=update_sampled_flow(f,[c,d],[trade(5,400)],lambda lo,hi:[])
+    assert bad["gap_count"]==6 and bad["recovery_error"]
     return {"status":"PASS","source":"synthetic fixtures; excluded from all ledgers",
-            "checks":["causal entry","pending fill","target","stop precedence","costs","gap recovery","expiry","idempotence","forward benchmark","drawdown"]}
+            "checks":["causal entry","pending fill","target","stop precedence","costs","gap recovery","expiry","idempotence","forward benchmark","drawdown","trade-flow gap recovery and dedup"]}
 
 self_test=paper_self_test()
 if "--self-test" in sys.argv:
@@ -398,14 +458,11 @@ def extensions():
     t=indicators.get("spot_trades",{})
     rows=t.get("trades",[])
     prior=old.get("flow_history",{})
-    if rows:
-        last=prior.get("last_ms",0)
-        overlap=bool(last and rows[0]["timestamp"]<last)
-        fresh=[r for r in rows if r["timestamp"]>last] if overlap else rows
-        delta=sum(float(r["amount"])*float(r["price"])*(1 if r["side"]=="buy" else -1) for r in fresh)
-        snapshot["flow_history"]={"last_ms":rows[-1]["timestamp"],"segment_delta_eur":delta+(prior.get("segment_delta_eur",0) if overlap else 0),"gap_count":prior.get("gap_count",0)+int(bool(last and not overlap)),"overlap":overlap,"note":"Sampled CVD resets on gaps; equal timestamp boundary may omit trades"}
-    else:
-        snapshot["flow_history"]=dict(prior,unavailable=True,note="No current trade sample; previous counters retained")
+    def fetch_trade_page(lo,hi):
+        url=base+"trades?limit=1000&start="+str(lo)+"&end="+str(hi)
+        req=urllib.request.Request(url,headers={"User-Agent":"btc-market-monitor/3.0","Accept":"application/json"})
+        with urllib.request.urlopen(req,timeout=4) as res: return json.load(res)
+    snapshot["flow_history"]=update_sampled_flow(prior,old.get("indicators",{}).get("spot_trades",{}).get("trades",[]),rows,fetch_trade_page)
     originals=[old.get("paper_ledger")]+[old.get("paper_variants",{}).get(n,{}).get("ledger") for n in ("balanced","experimental")]
     cursors=[x["active"]["cursor_ms"] for x in originals if x and x.get("active")]
     candles,errors=recover_candles(indicators.get("candles_1",{}).get("candles",[]),1,min(cursors) if cursors else None,obs_ms)
