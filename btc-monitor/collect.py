@@ -1,7 +1,7 @@
 import json, urllib.request, datetime, pathlib, collections, concurrent.futures
 import sys
 # Paper-only simulation, version 7. No private API, account or order endpoints.
-import copy, math
+import copy, math, time
 MINUTE = 60000
 QUARTER = 15 * MINUTE
 COST = 0.0035
@@ -27,7 +27,9 @@ def stats(ledger):
         "open_trade_drawdown_pct":None,
         "max_observed_close_drawdown_pct":ledger.get("max_observed_close_drawdown_pct"),
         "candidates":ledger.get("candidates",0),"fills":ledger.get("fills",0),
-        "expired":ledger.get("expired",0),"gap_events":ledger.get("gap_events",0)}
+        "expired":ledger.get("expired",0),"gap_events":ledger.get("gap_events",0),
+        "verified_no_trade_minutes":ledger.get("verified_no_trade_minutes",0),
+        "reconstructed_candle_minutes":ledger.get("reconstructed_candle_minutes",0)}
     return ledger
 
 def close_position(ledger, a, price, ts, reason):
@@ -54,7 +56,7 @@ def flag_gap(ledger, a, expected):
     a["data_gap"]=True
     a["missing_candle_ms"]=expected
 
-def advance_ledger(prior,d,candles,signal_ms,asof_ms=None):
+def advance_ledger(prior,d,candles,signal_ms,asof_ms=None,empty_minutes=(),reconstructed_minutes=()):
     ledger=copy.deepcopy(prior) if prior else new_ledger()
     a=ledger.get("active")
     if a:
@@ -68,8 +70,19 @@ def advance_ledger(prior,d,candles,signal_ms,asof_ms=None):
                 ledger["expired"]=ledger.get("expired",0)+1
                 ledger["active"]=None; break
             if ts not in lookup:
-                flag_gap(ledger,a,ts); break
+                if ts not in empty_minutes:
+                    flag_gap(ledger,a,ts); break
+                # Verified absence of market prints: advance time, not price.
+                # No synthetic OHLC, no fill, stop, target or drawdown update.
+                a.pop("missing_candle_ms",None); a.pop("data_gap",None)
+                a.setdefault("verified_no_trade_minutes",[]).append(ts)
+                ledger["verified_no_trade_minutes"]=ledger.get("verified_no_trade_minutes",0)+1
+                a["cursor_ms"]=ts+MINUTE
+                continue
             a.pop("missing_candle_ms",None); a.pop("data_gap",None)
+            if ts in reconstructed_minutes:
+                a.setdefault("reconstructed_candle_minutes",[]).append(ts)
+                ledger["reconstructed_candle_minutes"]=ledger.get("reconstructed_candle_minutes",0)+1
             _,o,hi,lo,cl,vol=lookup[ts]
             a["cursor_ms"]=ts+MINUTE
             if a["state"]=="pending":
@@ -97,7 +110,7 @@ def advance_ledger(prior,d,candles,signal_ms,asof_ms=None):
                 budget_eur=ledger["cash_eur"],signal_ms=signal_ms,fill_type="hypothetical_candle",
                 market_regime="above_hourly_ema20" if d.get("checks",{}).get("hourly_trend") else "below_or_equal_hourly_ema20")
             ledger["candidates"]=ledger.get("candidates",0)+1
-    ledger["note"]="Forward paper only; strict limit penetration, stop first, full post-signal candles, missing bars retry, no real orders."
+    ledger["note"]="Forward paper only; strict limit penetration, stop first, full post-signal candles, verified no-trade minutes advance without fills, unresolved bars retry, no real orders."
     return stats(ledger)
 
 def candle_benchmark(prior, candles, asof_ms):
@@ -159,6 +172,64 @@ def candle_benchmark(prior, candles, asof_ms):
     ledger["note"]="Separate predeclared candle-only forward benchmark; delayed replay of post-activation closed candles, next bar open, no order book or live execution claims; missing bars retry."
     return stats(ledger)
 
+def verify_missing_minute(ts, fetch_page, candle_lookup, asof_ms):
+    """Use complete public trade pages, not an invented flat candle.
+    Require evidence of activity either side of the missing minute; cross-check
+    adjacent known candle extremes and BTC volumes against the public prints.
+    Refuse to infer open/close when several boundary prints share a timestamp
+    with different prices. Later trades are used only to validate completeness,
+    never to change the past signal or fill price.
+    """
+    if ts+2*MINUTE>asof_ms or ts-MINUTE not in candle_lookup or ts+MINUTE not in candle_lookup:
+        raise ValueError("Both adjacent closed candles required")
+    lo,hi=ts-MINUTE,ts+2*MINUTE
+    page=fetch_page(max(0,lo-1),hi+1)
+    if not isinstance(page,list) or not page or len(page)>=1000:
+        raise ValueError("Missing or capped trade evidence")
+    ids=set(); groups={lo:[],ts:[],ts+MINUTE:[]}
+    for x in page:
+        t=x["timestamp"]; ident=x["id"]; price=float(x["price"]); size=float(x["amount"])
+        if not isinstance(t,int) or not lo-1<=t<=hi+1 or not ident or ident in ids:
+            raise ValueError("Invalid public trade timestamp or ID")
+        if not math.isfinite(price) or not math.isfinite(size) or price<=0 or size<=0:
+            raise ValueError("Invalid public trade price or amount")
+        ids.add(ident)
+        if lo<=t<hi: groups[t//MINUTE*MINUTE].append((t,price,size))
+    for k in (lo,ts+MINUTE):
+        adjacent=groups[k]; bar=candle_lookup[k]
+        if (not adjacent or
+            not math.isclose(max(x[1] for x in adjacent),bar[2],abs_tol=1e-8,rel_tol=0) or
+            not math.isclose(min(x[1] for x in adjacent),bar[3],abs_tol=1e-8,rel_tol=0) or
+            not math.isclose(sum(x[2] for x in adjacent),bar[5],abs_tol=1e-7,rel_tol=1e-7)):
+            raise ValueError("Adjacent trade evidence does not match candle")
+    trades=sorted(groups[ts])
+    if not trades: return None,len(page)
+    first={p for t,p,q in trades if t==trades[0][0]}
+    last={p for t,p,q in trades if t==trades[-1][0]}
+    if len(first)!=1 or len(last)!=1:
+        raise ValueError("Ambiguous opening or closing print")
+    prices=[x[1] for x in trades]
+    return [ts,next(iter(first)),max(prices),min(prices),next(iter(last)),sum(x[2] for x in trades)],len(page)
+
+def recover_missing_minutes(candles, cursor, asof_ms, fetch_page):
+    """Bound retries; never skip an unresolved minute."""
+    merged={r[0]:r for r in candles}; empty=set(); reconstructed=set(); evidence=[]
+    if cursor is None: return candles,empty,reconstructed,evidence
+    end=min(asof_ms//MINUTE*MINUTE,cursor+7*1439*MINUTE)
+    for ts in range(cursor,end,MINUTE):
+        if ts in merged: continue
+        if len(evidence)>=8: break
+        try:
+            bar,count=verify_missing_minute(ts,fetch_page,merged,asof_ms)
+            if bar is None:
+                empty.add(ts); status="verified_no_trades"
+            else:
+                merged[ts]=bar; reconstructed.add(ts); status="reconstructed_from_public_trades"
+            evidence.append({"timestamp_ms":ts,"status":status,"trade_page_count":count})
+        except Exception as exc:
+            evidence.append({"timestamp_ms":ts,"status":"unresolved","error":str(exc)})
+    return sorted(merged.values()),empty,reconstructed,evidence
+
 def update_sampled_flow(prior, old_rows, rows, fetch_page):
     """Deduplicate by trade ID, repair gaps only if all bounded pages are complete."""
     if not rows:
@@ -172,7 +243,7 @@ def update_sampled_flow(prior, old_rows, rows, fetch_page):
     current_ids={x.get("id") for x in rows if x.get("id")}
     ids_ok=bool(boundary) and all(x.get("id") for x in rows)
     overlap=bool(last and ids_ok and boundary<=current_ids and rows[0]["timestamp"]<last)
-    repaired=False; error=None; calls=0
+    repaired=False; error=None; calls=0; deadline=time.monotonic()+70
     merged={x.get("id",str(i)):x for i,x in enumerate(rows)}
     if last and not overlap:
         try:
@@ -182,7 +253,7 @@ def update_sampled_flow(prior, old_rows, rows, fetch_page):
                 if lo>hi: return
                 if hi-lo>24*3600000-2000:
                     mid=(lo+hi)//2; complete(lo,mid); complete(mid+1,hi); return
-                if calls>=24: raise ValueError("Trade recovery page budget exhausted")
+                if calls>=64 or time.monotonic()>=deadline: raise ValueError("Trade recovery page/time budget exhausted")
                 calls+=1
                 page=fetch_page(max(0,lo-1),hi+1)
                 if not isinstance(page,list): raise ValueError("Invalid public trades page")
@@ -232,6 +303,27 @@ def paper_self_test():
     l=advance_ledger(l,wait,[[MINUTE,100,106,97,100,1],[2*MINUTE,100,106,97,100,1]],3*MINUTE)
     assert l["closed"][0]["reason"]=="stop" and l["stats"]["gap_events"]==1
     assert len(advance_ledger(l,wait,[],4*MINUTE)["closed"])==1
+    # Missing minute only skipped after independent complete public-trade
+    # evidence, with adjacent candles checked; synthetic fixtures never persist.
+    l=advance_ledger(None,d,[],30000)
+    l=advance_ledger(l,wait,[[2*MINUTE,100,106,97,100,1]],3*MINUTE,empty_minutes={MINUTE})
+    assert l["closed"][0]["filled_ms"]==2*MINUTE
+    assert l["closed"][0]["verified_no_trade_minutes"]==[MINUTE]
+    assert l["stats"]["verified_no_trade_minutes"]==1
+    l=advance_ledger(None,d,[],30000)
+    l=advance_ledger(l,wait,[[MINUTE,100,102,99,101,1]],2*MINUTE)
+    l=advance_ledger(l,wait,[],3*MINUTE,empty_minutes={2*MINUTE})
+    assert l["active"]["state"]=="open" and not l["closed"] and l["active"]["cursor_ms"]==3*MINUTE
+    before=[MINUTE,100,100,100,100,1]; after=[3*MINUTE,102,102,102,102,1]
+    fixture=lambda i,t,p: {"id":str(i),"timestamp":t,"amount":"1","price":str(p)}
+    prints=[fixture(2,3*MINUTE+10,102),fixture(1,MINUTE+10,100)]
+    bars,empty,recon,ev=recover_missing_minutes([before,after],MINUTE,4*MINUTE,lambda lo,hi:prints)
+    assert empty=={2*MINUTE} and not recon and len(bars)==2 and ev[0]["status"]=="verified_no_trades"
+    bars,empty,recon,ev=recover_missing_minutes([before,after],MINUTE,4*MINUTE,lambda lo,hi:prints+[fixture(3,2*MINUTE+20,97)])
+    assert not empty and recon=={2*MINUTE} and bars[1]==[2*MINUTE,97,97,97,97,1]
+    for bad in ([],prints[:1],prints*500,prints+[fixture(3,2*MINUTE,97),fixture(4,2*MINUTE,98)]):
+        bars,empty,recon,ev=recover_missing_minutes([before,after],MINUTE,4*MINUTE,lambda lo,hi:bad)
+        assert not empty and not recon and ev[0]["status"]=="unresolved"
     # Equality doesn't fill; a pending order expires without profit or loss.
     l=advance_ledger(None,d,[],30000)
     bars=[[i*MINUTE,101,103,100,101,1] for i in range(1,16)]
@@ -258,7 +350,7 @@ def paper_self_test():
     bad=update_sampled_flow(f,[c,d],[trade(5,400)],lambda lo,hi:[])
     assert bad["gap_count"]==6 and bad["recovery_error"]
     return {"status":"PASS","source":"synthetic fixtures; excluded from all ledgers",
-            "checks":["causal entry","pending fill","target","stop precedence","costs","gap recovery","expiry","idempotence","forward benchmark","drawdown","trade-flow gap recovery and dedup"]}
+            "checks":["causal entry","pending fill","target","stop precedence","costs","gap recovery","expiry","idempotence","forward benchmark","drawdown","trade-flow gap recovery and dedup","verified no-trade minute","missing minute reconstructed from complete public prints","incomplete or ambiguous evidence rejected"]}
 
 self_test=paper_self_test()
 if "--self-test" in sys.argv:
@@ -432,14 +524,17 @@ def recover_candles(rows, interval, cursor, asof_ms):
     for _ in range(7):
         if start>=end: break
         # Avoid needless API calls when latest data covers the entire chunk.
-        stop=min(end,start+1440*step)
+        stop=min(end,start+1439*step)
         if any(ts not in merged for ts in range(start,stop,step)):
             url=base+"candles?interval="+str(interval)+"m&start="+str(start)+"&end="+str(stop)+"&limit=1440"
             try:
                 req=urllib.request.Request(url,headers={"User-Agent":"btc-market-monitor/3.0","Accept":"application/json"})
                 with urllib.request.urlopen(req,timeout=12) as res: data=json.load(res)
+                if not isinstance(data,list): raise ValueError("Invalid candle response")
                 for x in data:
                     row=[int(x[0])]+[float(v) for v in x[1:6]]
+                    if len(row)!=6 or row[0]%step or not all(math.isfinite(v) for v in row[1:]) or min(row[1:5])<=0 or row[2]<max(row[1],row[3],row[4]) or row[3]>min(row[1],row[4]) or row[5]<=0:
+                        raise ValueError("Invalid historical candle")
                     if start<=row[0]<stop and row[0]+step<=asof_ms:
                         merged[row[0]]=row
             except Exception as exc:
@@ -462,20 +557,25 @@ def extensions():
         url=base+"trades?limit=1000&start="+str(lo)+"&end="+str(hi)
         req=urllib.request.Request(url,headers={"User-Agent":"btc-market-monitor/3.0","Accept":"application/json"})
         with urllib.request.urlopen(req,timeout=4) as res: return json.load(res)
-    snapshot["flow_history"]=update_sampled_flow(prior,old.get("indicators",{}).get("spot_trades",{}).get("trades",[]),rows,fetch_trade_page)
     originals=[old.get("paper_ledger")]+[old.get("paper_variants",{}).get(n,{}).get("ledger") for n in ("balanced","experimental")]
     cursors=[x["active"]["cursor_ms"] for x in originals if x and x.get("active")]
-    candles,errors=recover_candles(indicators.get("candles_1",{}).get("candles",[]),1,min(cursors) if cursors else None,obs_ms)
+    # Reuse actual closed candles from the last successful snapshot as well.
+    def available_candles(key):
+        return old.get("indicators",{}).get(key,{}).get("candles",[])+indicators.get(key,{}).get("candles",[])
+    candles,errors=recover_candles(available_candles("candles_1"),1,max(0,min(cursors)-MINUTE) if cursors else None,obs_ms)
     snapshot["collection_health"]["backfill_errors"].extend(errors)
-    snapshot["paper_ledger"]=advance_ledger(originals[0],snapshot["decision"],candles,signal_ms,obs_ms)
+    candles,empty,reconstructed,evidence=recover_missing_minutes(candles,min(cursors) if cursors else None,obs_ms,fetch_trade_page)
+    snapshot["collection_health"]["minute_recovery"]=evidence
+    snapshot["paper_ledger"]=advance_ledger(originals[0],snapshot["decision"],candles,signal_ms,obs_ms,empty,reconstructed)
     snapshot["paper_variants"]={}
     for i,(name,n) in enumerate((("balanced",5),("experimental",4)),1):
         d=decision(n,True)
-        snapshot["paper_variants"][name]={"decision":d,"ledger":advance_ledger(originals[i],d,candles,signal_ms,obs_ms)}
+        snapshot["paper_variants"][name]={"decision":d,"ledger":advance_ledger(originals[i],d,candles,signal_ms,obs_ms,empty,reconstructed)}
     bench=old.get("candle_benchmark")
-    qrows,errors=recover_candles(indicators.get("candles_15",{}).get("candles",[]),15,bench.get("cursor_ms") if bench else None,obs_ms)
+    qrows,errors=recover_candles(available_candles("candles_15"),15,bench.get("cursor_ms") if bench else None,obs_ms)
     snapshot["collection_health"]["backfill_errors"].extend(errors)
     snapshot["candle_benchmark"]=candle_benchmark(bench,qrows,obs_ms if bench else signal_ms)
+    snapshot["flow_history"]=update_sampled_flow(prior,old.get("indicators",{}).get("spot_trades",{}).get("trades",[]),rows,fetch_trade_page)
     snapshot["validation"]={"status":"forward_test","min_closed_per_strategy":30,
         "preferred_closed_per_strategy":[50,100],
         "note":"Separate series, correlated signals are not independent. Candle benchmark may replay only after activation; full order book signals cannot be backfilled. No claimed historical or real performance."}
@@ -510,3 +610,4 @@ write_json(history/(now.strftime("%Y%m%dT%H%M%SZ")+".json"),summary)
 for f in history.glob("*.json"):
     if f.name < (now-datetime.timedelta(days=30)).strftime("%Y%m%dT%H%M%SZ"): f.unlink()
 print(json.dumps({"quality":snapshot["quality"],"self_test":self_test,"collection_health":snapshot["collection_health"]}))
+
