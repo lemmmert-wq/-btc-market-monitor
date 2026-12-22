@@ -1,0 +1,30 @@
+name: BTC strategy research
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'btc-monitor/research.py'
+      - '.github/workflows/btc-research.yml'
+permissions:
+  contents: write
+concurrency:
+  group: btc-research
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 btc-monitor/research.py
+      - name: Publish research only
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add btc-monitor/data/research.json
+          git commit -m "Publish historical BTC research" || exit 0
+          for i in 1 2 3 4; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1
