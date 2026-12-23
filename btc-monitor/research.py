@@ -23,10 +23,17 @@ def fetch():
                 time.sleep(2**attempt)
         time.sleep(.15)
     missing=[t for t in range(START,END,3600) if t not in rows]
-    if missing: raise RuntimeError(f'Missing {len(missing)} hourly candles; no results published')
-    return [rows[t] for t in sorted(rows)]
+    for t in missing:
+        q=urllib.parse.urlencode(dict(start=datetime.datetime.fromtimestamp(t-3600,UTC).isoformat(),end=datetime.datetime.fromtimestamp(t+7200,UTC).isoformat(),granularity=3600))
+        req=urllib.request.Request('https://api.exchange.coinbase.com/products/BTC-EUR/candles?'+q,headers={'User-Agent':'btc-paper-research/1'})
+        with urllib.request.urlopen(req,timeout=25) as f:
+            for ts,l,h,o,c,v in json.load(f):
+                if ts==t: rows[t]=(ts,o,h,l,c,v)
+        time.sleep(.25)
+    missing=[t for t in range(START,END,3600) if t not in rows]
+    return [rows[t] for t in sorted(rows)],missing
 def aggregate(rows,n):
-    return [(g[0][0],g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4],sum(x[5] for x in g)) for i in range(0,len(rows)-n+1,n) for g in [rows[i:i+n]]]
+    return [(g[0][0],g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4],sum(x[5] for x in g)) for i in range(len(rows)-n+1) if rows[i][0]%(n*3600)==0 for g in [rows[i:i+n]] if g[-1][0]-g[0][0]==(n-1)*3600]
 def test(rows,kind,lo,hi,cost=COST):
     cash=100.; qty=0.; entry=0.; trades=[]; peak=100.; dd=0.; costs=0.; pending=None; trail=0.
     for i,r in enumerate(rows):
@@ -50,11 +57,16 @@ def test(rows,kind,lo,hi,cost=COST):
     wins=[x for x in trades if x>0]; losses=[x for x in trades if x<=0]
     return dict(equity=equity,net_pct=equity-100,closed=len(trades),winrate=len(wins)/len(trades) if trades else None,avg_win=statistics.mean(wins) if wins else None,avg_loss=statistics.mean(losses) if losses else None,drawdown_pct=dd*100,costs=costs,open=bool(qty))
 def main():
-    rows=fetch(); results={}
+    rows,missing=fetch(); results={}
+    # Use only the contiguous suffix after the last unresolved gap; never bridge it.
+    effective_start=max(START,max(missing,default=START-3600)+3600)
+    effective_start=((effective_start+86399)//86400)*86400
+    rows=[r for r in rows if r[0]>=effective_start]
+    if effective_start>=SPLIT-60*86400: raise RuntimeError('Insufficient contiguous development data; no results published')
     for n in (1,4,24):
         bars=aggregate(rows,n)
         for kind in ('breakout','pullback','reversion','hold'):
-            results[f'{kind}_{n}h']={label:test(bars,kind,a,b,cost) for label,a,b,cost in [('development',START,SPLIT,COST),('holdout',SPLIT,END,COST),('holdout_double_cost',SPLIT,END,2*COST)]}
-    out=dict(source='Coinbase BTC-EUR',start=START,split=SPLIT,end=END,fee_slippage_per_side=COST,execution='next bar open; close-based exits; final equity net estimated liquidation cost; no forced close',results=results)
+            results[f'{kind}_{n}h']={label:test(bars,kind,a,b,cost) for label,a,b,cost in [('development',effective_start,SPLIT,COST),('holdout',SPLIT,END,COST),('holdout_double_cost',SPLIT,END,2*COST)]}
+    out=dict(source='Coinbase BTC-EUR',start=effective_start,requested_start=START,missing_hourly_timestamps=missing,split=SPLIT,end=END,fee_slippage_per_side=COST,execution='next bar open; close-based exits; final equity net estimated liquidation cost; no forced close',results=results)
     p=Path(__file__).parent/'data'/'research.json'; p.write_text(json.dumps(out,indent=2))
 if __name__=='__main__': main()
