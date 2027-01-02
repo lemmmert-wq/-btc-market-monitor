@@ -2,6 +2,7 @@ name: BTC market monitor
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - '.github/workflows/btc-market-monitor.yml'
       - 'btc-monitor/collect.py'
@@ -30,7 +31,8 @@ jobs:
             git reset --hard origin/main
             git clean -fd -- btc-monitor/data
             python3 btc-monitor/collect.py
-            git add btc-monitor/data
+            python3 btc-monitor/report.py || echo "::warning::Report not updated"
+            git add btc-monitor/data README.md
             if git diff --cached --quiet; then
               echo "No changes to publish"
               exit 0

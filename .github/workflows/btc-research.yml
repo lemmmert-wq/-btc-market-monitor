@@ -1,14 +1,17 @@
 name: BTC strategy research
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 1 * * *'
   push:
     paths:
       - 'btc-monitor/research.py'
+      - 'btc-monitor/report.py'
       - '.github/workflows/btc-research.yml'
 permissions:
   contents: write
 concurrency:
-  group: btc-research
+  group: btc-research-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   research:
@@ -16,15 +19,28 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - run: python3 btc-monitor/collect.py --self-test
       - run: python3 btc-monitor/research.py
-      - name: Publish research only
+      - name: Show report
+        run: |
+          python3 btc-monitor/report.py
+          cat README.md | tee -a "$GITHUB_STEP_SUMMARY"
+      # Other branches only test; results are published from main.
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add btc-monitor/data/research.json
-          git commit -m "Publish historical BTC research" || exit 0
+          cp btc-monitor/data/research.json /tmp/research.json
           for i in 1 2 3 4; do
-            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/research.json btc-monitor/data/research.json
+            python3 btc-monitor/report.py
+            git add btc-monitor/data/research.json README.md
+            git diff --cached --quiet && exit 0
+            git commit -m "Update BTC strategy research"
+            git push origin HEAD:main && exit 0
             sleep 5
           done
           exit 1
