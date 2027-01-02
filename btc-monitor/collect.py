@@ -180,13 +180,17 @@ def verify_missing_minute(ts, fetch_page, candle_lookup, asof_ms):
     with different prices. Later trades are used only to validate completeness,
     never to change the past signal or fill price.
     """
-    if ts+2*MINUTE>asof_ms or ts-MINUTE not in candle_lookup or ts+MINUTE not in candle_lookup:
-        raise ValueError("Both adjacent closed candles required")
-    lo,hi=ts-MINUTE,ts+2*MINUTE
+    # Nearest known candle on each side: several quiet minutes in a row are
+    # normal, so the direct neighbours may be missing as well.
+    left=next((ts-k*MINUTE for k in range(1,31) if ts-k*MINUTE in candle_lookup),None)
+    right=next((ts+k*MINUTE for k in range(1,31) if ts+k*MINUTE in candle_lookup),None)
+    if left is None or right is None or right+MINUTE>asof_ms:
+        raise ValueError("Closed candles required on both sides")
+    lo,hi=left,right+MINUTE
     page=fetch_page(max(0,lo-1),hi+1)
     if not isinstance(page,list) or not page or len(page)>=1000:
         raise ValueError("Missing or capped trade evidence")
-    ids=set(); groups={lo:[],ts:[],ts+MINUTE:[]}
+    ids=set(); groups={k:[] for k in range(lo,hi,MINUTE)}
     for x in page:
         t=x["timestamp"]; ident=x["id"]; price=float(x["price"]); size=float(x["amount"])
         if not isinstance(t,int) or not lo-1<=t<=hi+1 or not ident or ident in ids:
@@ -195,7 +199,7 @@ def verify_missing_minute(ts, fetch_page, candle_lookup, asof_ms):
             raise ValueError("Invalid public trade price or amount")
         ids.add(ident)
         if lo<=t<hi: groups[t//MINUTE*MINUTE].append((t,price,size))
-    for k in (lo,ts+MINUTE):
+    for k in (left,right):
         adjacent=groups[k]; bar=candle_lookup[k]
         if (not adjacent or
             not math.isclose(max(x[1] for x in adjacent),bar[2],abs_tol=1e-8,rel_tol=0) or
@@ -214,11 +218,12 @@ def verify_missing_minute(ts, fetch_page, candle_lookup, asof_ms):
 def recover_missing_minutes(candles, cursor, asof_ms, fetch_page):
     """Bound retries; never skip an unresolved minute."""
     merged={r[0]:r for r in candles}; empty=set(); reconstructed=set(); evidence=[]
+    deadline=time.monotonic()+120
     if cursor is None: return candles,empty,reconstructed,evidence
     end=min(asof_ms//MINUTE*MINUTE,cursor+7*1439*MINUTE)
     for ts in range(cursor,end,MINUTE):
         if ts in merged: continue
-        if len(evidence)>=8: break
+        if len(evidence)>=60 or time.monotonic()>=deadline: break
         try:
             bar,count=verify_missing_minute(ts,fetch_page,merged,asof_ms)
             if bar is None:
@@ -321,6 +326,12 @@ def paper_self_test():
     assert empty=={2*MINUTE} and not recon and len(bars)==2 and ev[0]["status"]=="verified_no_trades"
     bars,empty,recon,ev=recover_missing_minutes([before,after],MINUTE,4*MINUTE,lambda lo,hi:prints+[fixture(3,2*MINUTE+20,97)])
     assert not empty and recon=={2*MINUTE} and bars[1]==[2*MINUTE,97,97,97,97,1]
+    # Consecutive quiet minutes must not freeze an open position.
+    far=[5*MINUTE,102,102,102,102,1]
+    bars,empty,recon,ev=recover_missing_minutes([before,far],MINUTE,6*MINUTE,lambda lo,hi:[fixture(1,MINUTE+10,100),fixture(2,5*MINUTE+10,102)])
+    assert empty=={2*MINUTE,3*MINUTE,4*MINUTE} and not recon
+    bars,empty,recon,ev=recover_missing_minutes([before,far],MINUTE,6*MINUTE,lambda lo,hi:[x for x in (fixture(1,MINUTE+10,100),fixture(3,3*MINUTE+10,97),fixture(2,5*MINUTE+10,102)) if lo<=x["timestamp"]<=hi])
+    assert empty=={2*MINUTE,4*MINUTE} and recon=={3*MINUTE}
     for bad in ([],prints[:1],prints*500,prints+[fixture(3,2*MINUTE,97),fixture(4,2*MINUTE,98)]):
         bars,empty,recon,ev=recover_missing_minutes([before,after],MINUTE,4*MINUTE,lambda lo,hi:bad)
         assert not empty and not recon and ev[0]["status"]=="unresolved"
@@ -350,7 +361,7 @@ def paper_self_test():
     bad=update_sampled_flow(f,[c,d],[trade(5,400)],lambda lo,hi:[])
     assert bad["gap_count"]==6 and bad["recovery_error"]
     return {"status":"PASS","source":"synthetic fixtures; excluded from all ledgers",
-            "checks":["causal entry","pending fill","target","stop precedence","costs","gap recovery","expiry","idempotence","forward benchmark","drawdown","trade-flow gap recovery and dedup","verified no-trade minute","missing minute reconstructed from complete public prints","incomplete or ambiguous evidence rejected"]}
+            "checks":["causal entry","pending fill","target","stop precedence","costs","gap recovery","expiry","idempotence","forward benchmark","drawdown","trade-flow gap recovery and dedup","verified no-trade minute","consecutive no-trade minutes","missing minute reconstructed from complete public prints","incomplete or ambiguous evidence rejected"]}
 
 self_test=paper_self_test()
 if "--self-test" in sys.argv:
