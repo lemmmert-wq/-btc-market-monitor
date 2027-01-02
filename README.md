@@ -2,6 +2,31 @@
 
 Deze pagina wordt automatisch bijgewerkt. Er worden **geen echte orders** geplaatst.
 
+## Welke strategie werkt het best?
+
+Beste in de oefenperiode: **Uitbraak (4 uur)** (+85,8%). In de controleperiode: **-52,9%**, grootste daling 67,3%. Kopen en houden: +11,3%, grootste daling 62,4%.
+
+**Oordeel: nog geen bewezen voordeel** – verlies in de controleperiode; verlies bij dubbele kosten; bracht minder op dan kopen en houden.
+
+Oefenperiode: 01-01-2020 tot 01-01-2024. Controleperiode: tot 03-01-2027. Live: vanaf dan, berekend tot 02-01-2027.
+
+| Strategie | Oefen | Controle | Grootste daling (controle) | Trades (controle) | Live | Trades (live) |
+|---|--:|--:|--:|--:|--:|--:|
+| Gewoon kopen en houden (uur) | +513,3% | +15,6% | 64,4% | 0 | – | 0 |
+| Gewoon kopen en houden (4 uur) | +438,4% | +16,1% | 63,4% | 0 | – | 0 |
+| Gewoon kopen en houden (dag) | +328,2% | +11,3% | 62,4% | 0 | – | 0 |
+| Uitbraak (dag) | +177,9% | +37,7% | 32,4% | 17 | – | 0 |
+| Uitbraak (4 uur) | +85,8% | -52,9% | 67,3% | 97 | – | 0 |
+| Terugval in stijgende trend (dag) | +63,6% | +19,3% | 30,1% | 11 | – | 0 |
+| Terugval in stijgende trend (4 uur) | +16,6% | -56,4% | 66,1% | 76 | – | 0 |
+| Herstel na scherpe daling (dag) | -4,7% | -27,9% | 34,0% | 9 | – | 0 |
+| Herstel na scherpe daling (4 uur) | -72,9% | -56,5% | 60,0% | 115 | – | 0 |
+| Uitbraak (uur) | -89,0% | -95,4% | 95,7% | 391 | – | 0 |
+| Terugval in stijgende trend (uur) | -94,3% | -88,2% | 89,2% | 344 | – | 0 |
+| Herstel na scherpe daling (uur) | -99,1% | -97,6% | 97,7% | 531 | – | 0 |
+
+Nettoresultaat na kosten (0,35% per aankoop of verkoop). Ontbrekende koersuren: 16 van 61392.
+
 ## Robots met orderboekgegevens
 
 Elk begon met €100. Laatste meting: 02-01-2027 14:12 UTC.
