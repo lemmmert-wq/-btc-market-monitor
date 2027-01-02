@@ -29,14 +29,14 @@ Nettoresultaat na kosten (0,35% per aankoop of verkoop). Ontbrekende koersuren: 
 
 ## Robots met orderboekgegevens
 
-Elk begon met €100. Laatste meting: 02-01-2027 14:12 UTC.
+Elk begon met €100. Laatste meting: 02-01-2027 15:26 UTC.
 
 | Robot | Saldo | Trades | Winst | Kosten | Nu in positie |
 |---|--:|--:|--:|--:|:-:|
 | Streng (6 van 6 signalen) | €100,00 | 0 | – | €0,00 | nee |
 | Gebalanceerd (5 van 6) | €99,49 | 6 | 33,3% | €4,13 | nee |
 | Experimenteel (4 van 6) | €93,76 | 20 | 25,0% | €13,80 | nee |
-| Kortetermijn-momentum (15 min) | €65,27 | 72 | 23,6% | €42,14 | ja |
+| Kortetermijn-momentum (15 min) | €64,50 | 73 | 23,3% | €42,59 | nee |
 
 “Winst” is het deel van de trades met winst. Het saldo telt een open positie pas mee na verkoop.
 
